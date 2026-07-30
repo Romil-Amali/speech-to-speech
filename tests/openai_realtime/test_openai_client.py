@@ -148,6 +148,7 @@ RESPONSE_CREATED = "response.created"
 RESPONSE_DONE = "response.done"
 AUDIO_DELTA = "response.output_audio.delta"
 AUDIO_DONE = "response.output_audio.done"
+TRANSCRIPT_DELTA = "response.output_audio_transcript.delta"
 TRANSCRIPT_DONE = "response.output_audio_transcript.done"
 FUNCTION_CALL_DONE = "response.function_call_arguments.done"
 ERROR = "error"
@@ -274,12 +275,16 @@ class TestSDKVoiceTurn:
 
             server_env.text_output_queue.put(AssistantTextEvent(text="Hi there!"))
             event = await _recv(conn)
-            assert event.type == TRANSCRIPT_DONE
-            assert event.transcript == "Hi there!"
+            assert event.type == TRANSCRIPT_DELTA
+            assert event.delta == "Hi there!"
 
             server_env.output_queue.put(PIPELINE_END)
             event = await _recv(conn)
             assert event.type == AUDIO_DONE
+
+            event = await _recv(conn)
+            assert event.type == TRANSCRIPT_DONE
+            assert event.transcript == "Hi there!"
 
             event = await _recv(conn)
             assert event.type == RESPONSE_DONE
