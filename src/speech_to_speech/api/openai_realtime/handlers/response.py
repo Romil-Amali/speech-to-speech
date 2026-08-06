@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Literal, Optional
 
 from openai.types.realtime import (
+    ConversationItem,
+    RealtimeConversationItemFunctionCall,
     RealtimeResponse,
     ResponseAudioDoneEvent,
+    ResponseAudioTranscriptDeltaEvent,
     ResponseAudioTranscriptDoneEvent,
     ResponseCreatedEvent,
     ResponseCreateEvent,
@@ -14,9 +17,12 @@ from openai.types.realtime import (
     ResponseTextDeltaEvent,
     ResponseTextDoneEvent,
 )
+from openai.types.realtime.conversation_item import RealtimeConversationItemAssistantMessage
+from openai.types.realtime.realtime_conversation_item_assistant_message import Content
 from openai.types.realtime.realtime_response import Audio, AudioOutput
 from openai.types.realtime.realtime_response_status import RealtimeResponseStatus
 from openai.types.realtime.realtime_response_usage import RealtimeResponseUsage
+from pydantic import BaseModel, Field
 
 from speech_to_speech.api.openai_realtime.handlers.base import RealtimeBaseHandler
 from speech_to_speech.LLM.chat import ChatItemError
@@ -28,6 +34,14 @@ if TYPE_CHECKING:
     from speech_to_speech.api.openai_realtime.service import ServerEvent, _ResponseStatus, _StatusReason
 
 logger = logging.getLogger(__name__)
+
+
+class PendingAssistantOutput(BaseModel):
+    """Stable identity and transcript fragments for one assistant output item."""
+
+    item_id: str
+    output_index: int
+    text_parts: list[str] = Field(default_factory=list)
 
 
 class ResponseHandler(RealtimeBaseHandler):
@@ -66,30 +80,63 @@ class ResponseHandler(RealtimeBaseHandler):
         st.response_usage.reset()
         st.current_response_id = None
         st.current_item_id = None
-        st.content_index = 0
         st.in_response = False
         st.response_pending = False
         st.current_response_params = None
-        st.pending_output_text_parts = []
+        st.pending_assistant_output = None
+        st.pending_function_calls = []
 
     def _start_item(self, conn_id: str) -> str:
-        """Generate a new item ID, reset content index, and store it."""
+        """Generate and store a new item ID."""
         st = self._state(conn_id)
         item_id = _generate_id("item")
         st.current_item_id = item_id
-        st.content_index = 0
         st.input_audio_duration_s = 0.0
         return item_id
 
     def _current_item_id(self, conn_id: str) -> str:
         return self._state(conn_id).current_item_id or self._start_item(conn_id)
 
-    def _next_content_index(self, conn_id: str) -> int:
-        """Return the current content index and advance it."""
+    def begin_response(self, conn_id: str) -> tuple[str, str, list[ServerEvent]]:
+        """Ensure a response exists and announce an implicit response once."""
         st = self._state(conn_id)
-        idx = st.content_index
-        st.content_index += 1
-        return idx
+        need_created = st.current_response_id is None
+        resp_id, item_id = self._ensure_response(conn_id)
+        events: list[ServerEvent] = []
+        if need_created:
+            events.append(
+                ResponseCreatedEvent(
+                    type="response.created",
+                    event_id=self._next_event_id(),
+                    response=self._build_response(conn_id, "in_progress"),
+                )
+            )
+        return resp_id, item_id, events
+
+    def _ensure_assistant_output_item(self, conn_id: str, item_id: str) -> PendingAssistantOutput:
+        """Reserve the assistant's stable response-wide item ID and index."""
+        st = self._state(conn_id)
+        if st.pending_assistant_output is None:
+            st.pending_assistant_output = PendingAssistantOutput(
+                item_id=item_id,
+                output_index=len(st.pending_function_calls),
+            )
+            if not is_out_of_band(st.current_response_params):
+                st.last_item_id = item_id
+        return st.pending_assistant_output
+
+    def _assistant_text(self, conn_id: str) -> str:
+        """Assemble transcript parts using the active output modality's semantics."""
+        st = self._state(conn_id)
+        pending = st.pending_assistant_output
+        if pending is None:
+            return ""
+        if response_wants_audio(st.current_response_params):
+            # Audio text arrives as sentence-sized TTS chunks, so normalize
+            # chunk boundaries to one space. Text-only responses expose the
+            # model's exact deltas instead and must preserve their whitespace.
+            return " ".join(part.strip() for part in pending.text_parts if part.strip())
+        return "".join(pending.text_parts)
 
     def _build_response(
         self,
@@ -125,12 +172,58 @@ class ResponseHandler(RealtimeBaseHandler):
             audio=Audio(output=AudioOutput(voice=str(voice) if voice else None)),  # type: ignore[arg-type]
             conversation_id=conversation_id,
             metadata=metadata,
+            output=self._build_output_items(conn_id, status),
             usage=RealtimeResponseUsage(
                 input_tokens=st.response_usage.input_tokens,
                 output_tokens=st.response_usage.output_tokens,
                 total_tokens=st.response_usage.input_tokens + st.response_usage.output_tokens,
             ),
         )
+
+    # Annotated with ConversationItem (the SDK's own 9-type item union) rather
+    # than the two types actually produced: list is invariant, so a narrower
+    # element type is rejected where RealtimeResponse.output is assigned.
+    def _build_output_items(self, conn_id: str, status: _ResponseStatus) -> list[ConversationItem]:
+        """Build response.output in the same item order used by streaming events,
+        per the OpenAI Realtime protocol - see
+        https://platform.openai.com/docs/api-reference/realtime-server-events/session/updated
+        ("response.done will also have the complete data we need to call our function").
+        """
+        st = self._state(conn_id)
+        assistant_status: Literal["completed", "incomplete"] = "completed" if status == "completed" else "incomplete"
+        # Function calls have their own upstream status. A completed call stays
+        # completed even when later assistant audio is cancelled; only a call
+        # that was still in progress becomes incomplete at response close.
+        output: list[ConversationItem] = []
+        for call in st.pending_function_calls:
+            if call.status in ("completed", "incomplete"):
+                call_status = call.status
+            elif status == "completed":
+                call_status = "completed"
+            else:
+                call_status = "incomplete"
+            output.append(call.model_copy(update={"object": "realtime.item", "status": call_status}))
+
+        text = self._assistant_text(conn_id)
+        # Audio can reserve the assistant slot before its queued transcript is
+        # dispatched. Preserve that generated item even when cancellation leaves
+        # its transcript empty, so prior audio events still index response.output.
+        pending = st.pending_assistant_output
+        if pending is not None:
+            if response_wants_audio(st.current_response_params):
+                content = Content(type="output_audio", transcript=text)
+            else:
+                content = Content(type="output_text", text=text)
+            message = RealtimeConversationItemAssistantMessage(
+                type="message",
+                role="assistant",
+                id=pending.item_id,
+                object="realtime.item",
+                status=assistant_status,
+                content=[content],
+            )
+            output.insert(pending.output_index, message)
+        return output
 
     # ── Public handlers ───────────────────────────
 
@@ -211,37 +304,55 @@ class ResponseHandler(RealtimeBaseHandler):
     ) -> list[ServerEvent]:
         """Close the current response (audio/text done + response done).
 
-        Audio responses emit ``response.output_audio.done`` for any terminal
-        status. Text-only responses emit a single ``response.output_text.done``
-        carrying the full streamed text, but only on ``status="completed"`` —
-        a cancelled or failed text response sends no audio, so it just closes
-        with ``response.done``.
+        Audio responses emit one terminal transcript event followed by
+        ``response.output_audio.done`` after an assistant output was reserved.
+        Text-only responses emit one ``response.output_text.done`` carrying the
+        accumulated text for every terminal response state.
         """
         st = self._state(conn_id)
         events: list[ServerEvent] = []
+        # The router owns cancellation of an unannounced pending generation and
+        # clears its marker when it advances CancelScope. A terminal call has no
+        # generation identity, so clearing non-completed pending state here could
+        # erase a newer turn when an older completion arrives late.
+        if status == "completed" and st.response_pending and not st.in_response:
+            _, _, created_events = self.begin_response(conn_id)
+            events.extend(created_events)
         if st.in_response:
-            resp_id, item_id = self._ensure_response(conn_id)
-            if response_wants_audio(st.current_response_params):
+            resp_id, _ = self._ensure_response(conn_id)
+            pending = st.pending_assistant_output
+            if response_wants_audio(st.current_response_params) and pending is not None:
+                events.append(
+                    ResponseAudioTranscriptDoneEvent(
+                        type="response.output_audio_transcript.done",
+                        event_id=self._next_event_id(),
+                        content_index=0,
+                        item_id=pending.item_id,
+                        output_index=pending.output_index,
+                        response_id=resp_id,
+                        transcript=self._assistant_text(conn_id),
+                    )
+                )
                 events.append(
                     ResponseAudioDoneEvent(
                         type="response.output_audio.done",
                         event_id=self._next_event_id(),
                         content_index=0,
-                        item_id=item_id,
-                        output_index=0,
+                        item_id=pending.item_id,
+                        output_index=pending.output_index,
                         response_id=resp_id,
                     )
                 )
-            elif status == "completed" and st.pending_output_text_parts:
+            elif pending is not None:
                 events.append(
                     ResponseTextDoneEvent(
                         type="response.output_text.done",
                         event_id=self._next_event_id(),
                         content_index=0,
-                        item_id=item_id,
-                        output_index=0,
+                        item_id=pending.item_id,
+                        output_index=pending.output_index,
                         response_id=resp_id,
-                        text="".join(st.pending_output_text_parts),
+                        text=self._assistant_text(conn_id),
                     )
                 )
             events.append(
@@ -286,43 +397,48 @@ class ResponseHandler(RealtimeBaseHandler):
                 logger.debug("Dropping stale assistant text for turn=%s rev=%s", event.turn_id, event.turn_revision)
                 return []
         st = self._state(conn_id)
-        events: list[ServerEvent] = []
-        resp_id, item_id = self._ensure_response(conn_id)
-        st.last_item_id = item_id
-        output_idx = 0
-        if event.text:
-            if response_wants_audio(st.current_response_params):
+        resp_id, item_id, events = self.begin_response(conn_id)
+        wants_audio = response_wants_audio(st.current_response_params)
+        if event.text and (not wants_audio or event.text.strip()):
+            pending = self._ensure_assistant_output_item(conn_id, item_id)
+            previous_text = self._assistant_text(conn_id)
+            pending.text_parts.append(event.text)
+            if wants_audio:
+                # Sentence-sized pipeline chunks are normalized with a joining
+                # space. Emit the exact suffix added to the accumulated transcript
+                # so concatenating deltas reproduces the terminal transcript.
+                transcript = self._assistant_text(conn_id)
                 events.append(
-                    ResponseAudioTranscriptDoneEvent(
-                        type="response.output_audio_transcript.done",
+                    ResponseAudioTranscriptDeltaEvent(
+                        type="response.output_audio_transcript.delta",
                         event_id=self._next_event_id(),
                         content_index=0,
-                        item_id=item_id,
-                        output_index=output_idx,
+                        delta=transcript[len(previous_text) :],
+                        item_id=pending.item_id,
+                        output_index=pending.output_index,
                         response_id=resp_id,
-                        transcript=event.text,
                     )
                 )
             else:
                 # Stream the delta now; the matching response.output_text.done is
-                # emitted once at close in finish_response, carrying the per-chunk
-                # parts collected here, space-joined ("" when there were none).
-                st.pending_output_text_parts.append(event.text)
+                # emitted once at close in finish_response, carrying the exact
+                # concatenation of the streamed deltas.
                 events.append(
                     ResponseTextDeltaEvent(
                         type="response.output_text.delta",
                         event_id=self._next_event_id(),
                         content_index=0,
-                        item_id=item_id,
-                        output_index=output_idx,
+                        item_id=pending.item_id,
+                        output_index=pending.output_index,
                         response_id=resp_id,
                         delta=event.text,
                     )
                 )
-            output_idx += 1
         if event.tools:
             st.response_usage.tool_calls += len(event.tools)
             for tool in event.tools:
+                function_item_id = tool.id or _generate_id("item")
+                output_idx = len(st.pending_function_calls) + int(st.pending_assistant_output is not None)
                 events.append(
                     ResponseFunctionCallArgumentsDoneEvent(
                         type="response.function_call_arguments.done",
@@ -330,10 +446,25 @@ class ResponseHandler(RealtimeBaseHandler):
                         call_id=tool.call_id,
                         name=tool.name,
                         arguments=tool.arguments,
-                        item_id=item_id,
+                        item_id=function_item_id,
                         output_index=output_idx,
                         response_id=resp_id,
                     )
                 )
-                output_idx += 1
+                # Same item_id as the event above, so a client can correlate the
+                # streamed arguments with the item that lands in response.output.
+                # Status is stamped on at close, once the outcome is known.
+                st.pending_function_calls.append(
+                    RealtimeConversationItemFunctionCall(
+                        type="function_call",
+                        object="realtime.item",
+                        id=function_item_id,
+                        call_id=tool.call_id,
+                        name=tool.name,
+                        arguments=tool.arguments,
+                        status=tool.status or "completed",
+                    )
+                )
+                if not is_out_of_band(st.current_response_params):
+                    st.last_item_id = function_item_id
         return events
