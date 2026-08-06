@@ -175,7 +175,7 @@ This installs the package in editable mode and makes the `speech-to-speech` CLI 
 | TTS | [ChatTTS](https://github.com/2noise/ChatTTS) | CUDA / CPU | `chattts` |
 | TTS | [MMS TTS](https://huggingface.co/docs/transformers/model_doc/mms) | CUDA / CPU | built-in |
 
-Select implementations with `--stt`, `--llm_backend`, and `--tts`. Run `speech-to-speech serve -h` for exact values and backend-specific flags.
+Select implementations with `--stt`, `--llm_backend`, and `--tts`. The CLI constructs configuration only for the selected backends; known options for inactive backends remain accepted for compatibility but are ignored with a warning. JSON configuration may likewise include extra inactive-backend keys, which are ignored. Run `speech-to-speech serve -h` for the defaults, or pass selectors before `-h` to see another combination's backend-specific flags (for example, `speech-to-speech serve --stt mlx-audio-whisper -h`).
 
 ## Commands
 
@@ -495,8 +495,8 @@ Language coverage depends on the STT and TTS backends you pick, not on the pipel
 
 Make sure the STT, LLM, and TTS you pair all cover your target language(s). Two usage patterns:
 
-- **Single language**: set `--language` to the target language code. The default is `en`.
-- **Language switching**: set `--language auto`. The STT detects the language of each spoken prompt and forwards it to the LLM. Optionally add `--enable_lang_prompt` to append a "Please reply to my message in ..." instruction. It defaults to `False`; large LLMs usually infer the language from context, but the explicit instruction can help smaller models.
+- **Single language**: with Parakeet TDT or a Whisper-family backend, set `--language` to the target language code. The default is `en` for Whisper-family backends; Parakeet auto-detects when the flag is omitted.
+- **Language switching**: with Parakeet TDT or a Whisper-family backend, set `--language auto`. The STT detects the language of each spoken prompt and forwards it to the LLM. Optionally add `--enable_lang_prompt` to append a "Please reply to my message in ..." instruction. It defaults to `False`; large LLMs usually infer the language from context, but the explicit instruction can help smaller models.
 
 Automatic language detection:
 
