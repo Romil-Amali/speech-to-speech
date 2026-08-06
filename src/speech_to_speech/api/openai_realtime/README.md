@@ -86,6 +86,7 @@ flowchart LR
 | `response.created` | Emitted on the first outbound audio chunk (response is `in_progress`). |
 | `response.output_audio.delta` | Base64 PCM audio chunk from TTS. |
 | `response.output_audio.done` | Audio stream complete for the current output item. |
+| `response.output_audio_transcript.delta` | Streaming assistant transcript text. |
 | `response.output_audio_transcript.done` | Full assistant text transcript for the turn. |
 | `response.function_call_arguments.done` | Tool call with `call_id`, `name`, and JSON `arguments`. |
 | `response.done` | Response finished (`completed`, `cancelled` with reason `turn_detected` or `client_cancelled`). |
@@ -145,7 +146,7 @@ Tools are passed natively as the `tools=` parameter to `client.responses.create`
 ### Common output path
 
 Both handlers yield `(text, language_code, tools)` tuples. `LMOutputProcessor` forwards clean text to TTS and puts `{"type": "assistant_text", "text": ..., "tools": [...]}` on the `text_output_queue`. The router's `_send_loop` translates these into:
-- `response.output_audio_transcript.done` for the text
+- `response.output_audio_transcript.delta` for each text chunk and one terminal `response.output_audio_transcript.done` for the full text
 - `response.function_call_arguments.done` for each tool call
 
 ### Tool result flow

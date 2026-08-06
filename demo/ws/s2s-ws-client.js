@@ -178,12 +178,10 @@ export class S2sWsRealtimeClient extends EventTarget {
      * UI can tell a barge-in cut (keep it) from a never-heard speculative
      * response (drop it). */
     this._audibleResponses = new Set();
-    /** @type {Map<string, string>} The CURRENT assistant transcript segment per
-     * response, accumulated from streamed deltas (reset on each segment's done). */
+    /** @type {Map<string, string>} The current assistant transcript per response,
+     * accumulated from streamed deltas until its terminal done event. */
     this._asstTranscriptByResp = new Map();
-    /** @type {Map<string, string>} Completed assistant transcript segments per
-     * response, space-joined. A single response can emit several
-     * `*.transcript.done` events; we concatenate them until response.done. */
+    /** @type {Map<string, string>} Completed assistant transcripts by response. */
     this._asstFullByResp = new Map();
     this._muted = false;
     // ── Response lock ────────────────────────────────────────────────────
@@ -873,8 +871,7 @@ export class S2sWsRealtimeClient extends EventTarget {
       case "response.audio_transcript.done":
       case "response.output_audio_transcript.done": {
         const rid = typeof event.response_id === "string" ? event.response_id : "";
-        // This is ONE completed segment. A response can emit several; concatenate
-        // them, space-separated, until response.done clears the accumulator.
+        // The terminal event carries the complete transcript for the response.
         const segment =
           (typeof event.transcript === "string" && event.transcript) ||
           this._asstTranscriptByResp.get(rid) ||

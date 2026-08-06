@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Optional
 from openai.types.realtime import (
     RealtimeResponse,
     ResponseAudioDoneEvent,
+    ResponseAudioTranscriptDeltaEvent,
     ResponseAudioTranscriptDoneEvent,
     ResponseCreatedEvent,
     ResponseCreateEvent,
@@ -71,6 +72,7 @@ class ResponseHandler(RealtimeBaseHandler):
         st.response_pending = False
         st.current_response_params = None
         st.pending_output_text_parts = []
+        st.pending_output_audio_transcript_parts = []
 
     def _start_item(self, conn_id: str) -> str:
         """Generate a new item ID, reset content index, and store it."""
@@ -232,6 +234,18 @@ class ResponseHandler(RealtimeBaseHandler):
                         response_id=resp_id,
                     )
                 )
+                if st.pending_output_audio_transcript_parts:
+                    events.append(
+                        ResponseAudioTranscriptDoneEvent(
+                            type="response.output_audio_transcript.done",
+                            event_id=self._next_event_id(),
+                            content_index=0,
+                            item_id=item_id,
+                            output_index=0,
+                            response_id=resp_id,
+                            transcript="".join(st.pending_output_audio_transcript_parts),
+                        )
+                    )
             elif status == "completed" and st.pending_output_text_parts:
                 events.append(
                     ResponseTextDoneEvent(
@@ -292,15 +306,16 @@ class ResponseHandler(RealtimeBaseHandler):
         output_idx = 0
         if event.text:
             if response_wants_audio(st.current_response_params):
+                st.pending_output_audio_transcript_parts.append(event.text)
                 events.append(
-                    ResponseAudioTranscriptDoneEvent(
-                        type="response.output_audio_transcript.done",
+                    ResponseAudioTranscriptDeltaEvent(
+                        type="response.output_audio_transcript.delta",
                         event_id=self._next_event_id(),
                         content_index=0,
                         item_id=item_id,
                         output_index=output_idx,
                         response_id=resp_id,
-                        transcript=event.text,
+                        delta=event.text,
                     )
                 )
             else:

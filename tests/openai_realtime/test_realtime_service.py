@@ -23,6 +23,7 @@ from openai.types.realtime import (
     RealtimeErrorEvent,
     ResponseAudioDeltaEvent,
     ResponseAudioDoneEvent,
+    ResponseAudioTranscriptDeltaEvent,
     ResponseAudioTranscriptDoneEvent,
     ResponseCancelEvent,
     ResponseCreatedEvent,
@@ -752,12 +753,17 @@ class TestEncodeAudioChunk:
         assert events[1].output_index == 0
         assert events[1].delta == base64.b64encode(audio).decode("ascii")
 
-    def test_subsequent_chunks_increment_content_index(self, service, conn_id):
-        service.encode_audio_chunk(conn_id, _pcm_bytes(256))  # first
-        events = service.encode_audio_chunk(conn_id, _pcm_bytes(256))  # second
-        assert len(events) == 1
-        assert isinstance(events[0], ResponseAudioDeltaEvent)
-        assert events[0].content_index == 1
+    def test_subsequent_chunks_keep_the_same_content_index(self, service, conn_id):
+        first_events = service.encode_audio_chunk(conn_id, _pcm_bytes(256))
+        second_events = service.encode_audio_chunk(conn_id, _pcm_bytes(256))
+
+        first_delta = first_events[1]
+        second_delta = second_events[0]
+        assert isinstance(first_delta, ResponseAudioDeltaEvent)
+        assert isinstance(second_delta, ResponseAudioDeltaEvent)
+        assert first_delta.content_index == second_delta.content_index == 0
+        assert first_delta.item_id == second_delta.item_id
+        assert first_delta.response_id == second_delta.response_id
 
     def test_response_created_includes_metadata(self, service, conn_id):
         from openai.types.realtime.realtime_response_create_params import RealtimeResponseCreateParams
@@ -953,17 +959,17 @@ class TestDispatchPipelineEvent:
 
     # -- assistant_text --
 
-    def test_assistant_text_emits_transcript_done(self, service, conn_id):
+    def test_assistant_text_emits_transcript_delta(self, service, conn_id):
         events = service.dispatch_pipeline_event(
             conn_id,
             AssistantTextEvent(text="Hello there"),
         )
         assert len(events) == 1
         evt = events[0]
-        assert isinstance(evt, ResponseAudioTranscriptDoneEvent)
+        assert isinstance(evt, ResponseAudioTranscriptDeltaEvent)
         assert evt.content_index == 0
         assert evt.output_index == 0
-        assert evt.transcript == "Hello there"
+        assert evt.delta == "Hello there"
 
     def test_assistant_text_with_tools(self, service, conn_id):
         events = service.dispatch_pipeline_event(
@@ -977,7 +983,7 @@ class TestDispatchPipelineEvent:
             ),
         )
         assert len(events) == 3
-        assert isinstance(events[0], ResponseAudioTranscriptDoneEvent)
+        assert isinstance(events[0], ResponseAudioTranscriptDeltaEvent)
         assert events[0].output_index == 0
         assert isinstance(events[1], ResponseFunctionCallArgumentsDoneEvent)
         assert events[1].output_index == 1
@@ -986,6 +992,20 @@ class TestDispatchPipelineEvent:
         assert json.loads(events[1].arguments) == {"city": "Paris"}
         assert isinstance(events[2], ResponseFunctionCallArgumentsDoneEvent)
         assert events[2].output_index == 2
+
+    def test_audio_transcript_done_concatenates_streamed_parts(self, service, conn_id):
+        first_events = service.dispatch_pipeline_event(conn_id, AssistantTextEvent(text="Hello there. "))
+        second_events = service.dispatch_pipeline_event(conn_id, AssistantTextEvent(text="How are you?"))
+
+        assert len(first_events) == len(second_events) == 1
+        assert all(isinstance(event, ResponseAudioTranscriptDeltaEvent) for event in first_events + second_events)
+
+        done_events = service.finish_response(conn_id)
+        transcript_done = [event for event in done_events if isinstance(event, ResponseAudioTranscriptDoneEvent)]
+        assert len(transcript_done) == 1
+        assert transcript_done[0].content_index == 0
+        assert transcript_done[0].output_index == 0
+        assert transcript_done[0].transcript == "Hello there. How are you?"
 
     def test_assistant_text_tools_only(self, service, conn_id):
         events = service.dispatch_pipeline_event(
@@ -1135,8 +1155,8 @@ class TestDispatchPipelineEvent:
         thread.join(timeout=1.0)
 
         assert len(result["events"]) == 1
-        assert isinstance(result["events"][0], ResponseAudioTranscriptDoneEvent)
-        assert result["events"][0].transcript == "latest"
+        assert isinstance(result["events"][0], ResponseAudioTranscriptDeltaEvent)
+        assert result["events"][0].delta == "latest"
         assert tracker.is_committed("turn_1", 0)
         service.unregister(conn_id)
 
@@ -1192,8 +1212,8 @@ class TestDispatchPipelineEvent:
 
         assert events is not None
         assert len(events) == 1
-        assert isinstance(events[0], ResponseAudioTranscriptDoneEvent)
-        assert events[0].transcript == "latest"
+        assert isinstance(events[0], ResponseAudioTranscriptDeltaEvent)
+        assert events[0].delta == "latest"
         assert tracker.is_committed("turn_1", 0)
         service.unregister(conn_id)
 
@@ -1216,8 +1236,8 @@ class TestDispatchPipelineEvent:
 
         assert events is not None
         assert len(events) == 1
-        assert isinstance(events[0], ResponseAudioTranscriptDoneEvent)
-        assert events[0].transcript == "latest"
+        assert isinstance(events[0], ResponseAudioTranscriptDeltaEvent)
+        assert events[0].delta == "latest"
         assert tracker.is_committed("turn_1", 0)
         service.unregister(conn_id)
 
@@ -1256,7 +1276,7 @@ class TestDispatchPipelineEvent:
         assert e1[0].content_index == 0
         assert e1[0].delta == "hel"
         assert isinstance(e2[0], ConversationItemInputAudioTranscriptionDeltaEvent)
-        assert e2[0].content_index == 1
+        assert e2[0].content_index == 0
 
     # -- transcription_completed --
 

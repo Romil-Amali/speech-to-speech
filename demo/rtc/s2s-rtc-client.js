@@ -598,8 +598,7 @@ export class S2sRtcRealtimeClient extends EventTarget {
       case "response.audio_transcript.done":
       case "response.output_audio_transcript.done": {
         const rid = typeof event.response_id === "string" ? event.response_id : "";
-        // ONE completed segment; a response can emit several — concatenate
-        // until response.done clears the accumulator.
+        // The terminal event carries the complete transcript for the response.
         const segment =
           (typeof event.transcript === "string" && event.transcript) ||
           this._asstTranscriptByResp.get(rid) ||
